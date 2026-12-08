@@ -93,7 +93,7 @@ pub fn parse_lock_entries(text: &str) -> Result<Vec<LockEntry>> {
     if is_comment_only(text) {
         return Ok(Vec::new());
     }
-    let entries: Vec<LockEntry> = serde_yaml::from_str(text).context("parsing locks YAML")?;
+    let entries: Vec<LockEntry> = yaml_serde::from_str(text).context("parsing locks YAML")?;
     Ok(entries)
 }
 
@@ -657,7 +657,7 @@ fn append_entries_atomic(path: &Path, entries: &[LockEntry]) -> Result<()> {
     if !new_text.ends_with("\n\n") {
         new_text.push('\n');
     }
-    new_text.push_str(&serde_yaml::to_string(entries)?);
+    new_text.push_str(&yaml_serde::to_string(entries)?);
     let temp_path = path.with_extension("yaml.tmp");
     std::fs::write(&temp_path, new_text)
         .with_context(|| format!("writing {}", temp_path.display()))?;
@@ -678,9 +678,9 @@ mod tests {
     use crate::schema;
     use proptest::collection::vec;
     use proptest::prelude::*;
-    use serde_yaml::{Mapping, Value};
     use std::sync::{Mutex, MutexGuard};
     use tempfile::{NamedTempFile, TempDir};
+    use yaml_serde::{Mapping, Value};
 
     fn entry(slug: &str, body: &str) -> LockEntry {
         LockEntry {
@@ -691,6 +691,136 @@ mod tests {
             supersedes: None,
             body: body.to_string(),
         }
+    }
+
+    #[test]
+    fn locks_yaml_round_trip_preserves_original_bytes() {
+        // Captured with serde_yaml 0.9.34 before migrating to yaml_serde.
+        // Freeze field order, scalar quoting, Unicode, escapes, and all block chomp modes.
+        const ORIGINAL: &str = r###"- slug: compat-0
+  title: plain
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: null
+  body: single line
+- slug: compat-1
+  title: 'true'
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-0
+  body: |
+    line one
+    line two
+- slug: compat-2
+  title: 'colon: # hash'
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-1
+  body: |+
+    paragraph
+
+    next
+
+- slug: compat-3
+  title: café — λ
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-2
+  body: |-
+    no final
+    newline
+- slug: compat-4
+  title: plain
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-3
+  body: ''
+- slug: compat-5
+  title: 'true'
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-4
+  body: " space\tand \"quotes\" \\ slash\n"
+- slug: compat-6
+  title: 'colon: # hash'
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-5
+  body: |
+    café · λ 🚀
+- slug: compat-7
+  title: café — λ
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-6
+  body: 'true'
+- slug: compat-8
+  title: plain
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-7
+  body: 'null'
+- slug: compat-9
+  title: 'true'
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-8
+  body: 2026-12-08
+- slug: compat-10
+  title: 'colon: # hash'
+  scope: shared
+  locked_on: 2026-12-08
+  supersedes: compat-9
+  body: '# comment: value'
+"###;
+        let bodies = [
+            "single line",
+            "line one\nline two\n",
+            "paragraph\n\nnext\n\n",
+            "no final\nnewline",
+            "",
+            " space\tand \"quotes\" \\ slash\n",
+            "café · λ 🚀\n",
+            "true",
+            "null",
+            "2026-12-08",
+            "# comment: value",
+        ];
+        let titles = ["plain", "true", "colon: # hash", "café — λ"];
+        let entries: Vec<LockEntry> = bodies
+            .iter()
+            .enumerate()
+            .map(|(index, body)| LockEntry {
+                slug: format!("compat-{index}"),
+                title: titles[index % titles.len()].to_string(),
+                scope: "shared".to_string(),
+                locked_on: "2026-12-08".to_string(),
+                supersedes: index.checked_sub(1).map(|prior| format!("compat-{prior}")),
+                body: body.to_string(),
+            })
+            .collect();
+        assert_eq!(parse_lock_entries(ORIGINAL).unwrap(), entries);
+        assert_eq!(
+            yaml_serde::to_string(&entries).unwrap().as_bytes(),
+            ORIGINAL.as_bytes()
+        );
+        assert_eq!(
+            yaml_serde::to_string(&parse_lock_entries(ORIGINAL).unwrap()).unwrap(),
+            ORIGINAL
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("locks.yaml");
+        append_entries_atomic(&store, &entries).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            format!("{LOCKS_HEADER}{ORIGINAL}")
+        );
+        append_entries_atomic(&store, &entries).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            format!("{LOCKS_HEADER}{ORIGINAL}\n{ORIGINAL}")
+        );
     }
 
     #[test]
@@ -1273,7 +1403,7 @@ mod tests {
         prop_oneof![
             "\\PC*",
             vec(lock_mapping_value(), 0..12)
-                .prop_map(|values| serde_yaml::to_string(&values).unwrap()),
+                .prop_map(|values| yaml_serde::to_string(&values).unwrap()),
             duplicate_key_yaml(),
             deeply_nested_yaml(),
         ]

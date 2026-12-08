@@ -125,12 +125,41 @@ fn search_prepared(
     hits.dedup_by(|a, b| a.kind == b.kind && a.id == b.id);
     hits.truncate(limit);
 
-    for hit in &hits {
-        if hit.kind == "memory" {
-            storage::log_recall_event(conn, hit.id, as_agent, scope)?;
+    if conn.is_readonly("main")? {
+        // CLI reads never wait behind ingest for optional recall accounting.
+        if hits.iter().any(|hit| hit.kind == "memory")
+            && let Err(err) = log_read_only_recalls(conn, &hits, as_agent, scope)
+        {
+            eprintln!("shelves: recall logging skipped; search results are available: {err:#}");
         }
+    } else {
+        log_recalls(conn, &hits, as_agent, scope)?;
     }
     Ok(hits)
+}
+
+fn log_recalls(conn: &Connection, hits: &[SearchHit], agent: &str, scope: &str) -> Result<()> {
+    for hit in hits.iter().filter(|hit| hit.kind == "memory") {
+        storage::log_recall_event(conn, hit.id, agent, scope)?;
+    }
+    Ok(())
+}
+
+fn log_read_only_recalls(
+    reader: &Connection,
+    hits: &[SearchHit],
+    agent: &str,
+    scope: &str,
+) -> Result<()> {
+    let path = reader
+        .path()
+        .ok_or_else(|| anyhow::anyhow!("no database path"))?;
+    let mut writer = storage::open_existing_read_write(std::path::Path::new(path))?;
+    writer.busy_timeout(std::time::Duration::ZERO)?;
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    log_recalls(&tx, hits, agent, scope)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn memory_relevance_scores(

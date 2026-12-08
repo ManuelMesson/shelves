@@ -54,7 +54,7 @@ pub fn parse_external_memory(path: &Path, text: &str) -> Vec<MemoryDoc> {
     let (frontmatter, body) = split_frontmatter(text);
     let visibility = frontmatter_visibility(frontmatter);
     let parsed: ExternalFrontmatter = frontmatter
-        .and_then(|raw| serde_yaml::from_str(raw).ok())
+        .and_then(|raw| yaml_serde::from_str(raw).ok())
         .unwrap_or_default();
     let fallback = path
         .file_stem()
@@ -104,7 +104,7 @@ pub fn parse_agent_memory(path: &Path, text: &str) -> Vec<MemoryDoc> {
     let mut docs = parse_external_memory(path, text);
     let explicit_owner = split_frontmatter(text)
         .0
-        .and_then(|raw| serde_yaml::from_str::<ExternalFrontmatter>(raw).ok())
+        .and_then(|raw| yaml_serde::from_str::<ExternalFrontmatter>(raw).ok())
         .and_then(|frontmatter| frontmatter.owner)
         .filter(|owner| !owner.trim().is_empty())
         .map(|owner| normalize_agent_owner(&owner));
@@ -966,6 +966,20 @@ mod tests {
     }
 
     #[test]
+    fn owner_hints_are_empty_without_configuration() {
+        let _lock = env_lock().lock().unwrap();
+        let old_hints = std::env::var("SHELVES_AGENT_HINTS").ok();
+        let old_root = std::env::var("AIOS_ROOT").ok();
+        unsafe {
+            std::env::remove_var("SHELVES_AGENT_HINTS");
+            std::env::remove_var("AIOS_ROOT");
+        }
+        assert!(agent_hints().is_empty());
+        restore_env("SHELVES_AGENT_HINTS", old_hints);
+        restore_env("AIOS_ROOT", old_root);
+    }
+
+    #[test]
     fn actor_hints_can_come_from_workspace_roster() {
         let _lock = env_lock().lock().unwrap();
         let tmp = TempDir::new().unwrap();
@@ -1160,6 +1174,29 @@ It deleted the line that came out of the comprehension gate.
             "Base resume — The compactor attacks the summary FIRST."
         );
         assert!(docs[2].body.contains("deleted the gated line"));
+    }
+
+    #[test]
+    fn meeting_parser_keeps_nested_bold_bullets_in_parent_section() {
+        let docs = parse_meeting_file(
+            Path::new("/tmp/2026-10-03-nested-decisions.md"),
+            "# Meeting — Nested decisions\n**Date:** 2026-10-03\n\n- **Parent decision.** Keep the supporting evidence together.\n  - **Nested evidence.** This belongs to the parent.\n\t- **Tabbed evidence.** This also belongs to the parent.\n- **Next decision.** A separate top-level section.\n",
+        );
+
+        assert_eq!(docs.len(), 3);
+        assert_eq!(docs[1].summary, "Nested decisions — Parent decision.");
+        assert!(
+            docs[1]
+                .body
+                .contains("  - **Nested evidence.** This belongs to the parent.")
+        );
+        assert!(
+            docs[1]
+                .body
+                .contains("\t- **Tabbed evidence.** This also belongs to the parent.")
+        );
+        assert_eq!(docs[2].summary, "Nested decisions — Next decision.");
+        assert!(!docs[2].body.contains("Nested evidence"));
     }
 
     #[test]

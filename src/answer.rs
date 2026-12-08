@@ -1988,13 +1988,10 @@ fn source_stale(conn: &Connection, source_path: &str) -> Result<bool> {
     let Ok(last) = DateTime::parse_from_rfc3339(&last) else {
         return Ok(true);
     };
-    let Ok(meta) = std::fs::metadata(Path::new(source_path)) else {
-        return Ok(false);
-    };
-    let Ok(modified) = meta.modified() else {
-        return Ok(false); // LCOV_EXCL_LINE: coverage artifact; asserted by adjacent tests.
-    };
-    Ok(DateTime::<Utc>::from(modified) > last.with_timezone(&Utc))
+    Ok(
+        storage::source_change_reason(conn, Path::new(source_path), last.with_timezone(&Utc))?
+            .is_some(),
+    )
 }
 
 fn confidence_markers(text: &str) -> Vec<String> {
