@@ -98,3 +98,21 @@ the regression. Never copy live workspace content into a fixture.
 Unchanged memory upserts and repeated episode identities are idempotent. Episode
 identity includes body content, so a later source record with the same timestamp
 and summary but a changed body remains observable instead of being discarded.
+
+## Concurrent reads and freshness
+
+Initialize or migrate an index with `shelves ingest` before using `context` or
+`misses list`. These two commands require an existing index; they never create
+one. Context opens it read-only with a five-second busy timeout. Other read
+commands initialize a new index once, then avoid schema writes on current
+indexes so they can answer while ingest holds the writer. Search still returns
+results if recall logging is busy and reports the skipped logging on stderr.
+
+`missed` waits up to ten minutes for the writer. Its row and full-text entry
+commit in one transaction; a failed full-text write leaves no partial miss.
+
+`stats --json` includes `stale` and `stale_reason` (null when fresh). A full
+ingest records source paths and SHA-256 fingerprints. Changed content, an
+added/removed source, skipped files, or an ingest older than three hours each
+report a reason. Metadata-only timestamp changes remain fresh. Existing indexes
+retain legacy timestamp checks until reingested.

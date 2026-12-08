@@ -1,0 +1,10 @@
+[advisories]
+ignore = [
+    # chrono has no patched release: RUSTSEC-2026-0543 marks all versions
+    # unmaintained, with no reported vulnerability. A jiff/time migration spans
+    # nine engine modules and needs its own date/time compatibility review.
+    # Keep this maintenance-only exception scoped to that advisory.
+    # Owner: engine maintainers. Review by: 2027-01-08.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0543.html
+    "RUSTSEC-2026-0543",
+]

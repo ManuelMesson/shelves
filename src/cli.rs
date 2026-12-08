@@ -469,7 +469,7 @@ fn run() -> Result<()> {
         }
         Some(Commands::Search(args)) => {
             let query = args.query.join(" ");
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let hits = search::search(
                 &conn,
                 &query,
@@ -486,7 +486,7 @@ fn run() -> Result<()> {
             if query.trim().is_empty() {
                 bail!("ask requires a query");
             }
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let hits = answer::ask(
                 &conn,
                 &args.agent,
@@ -501,7 +501,7 @@ fn run() -> Result<()> {
         Some(Commands::Grant(args)) => change_grant(&db, args, false)?,
         Some(Commands::Revoke(args)) => change_grant(&db, args, true)?,
         Some(Commands::Grants(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let mut stmt = conn.prepare("SELECT ts, actor, action, owner_node, reader, row_kind, row_id, include_private FROM grant_audit ORDER BY id")?;
             let rows = stmt
                 .query_map([], |r| {
@@ -536,7 +536,7 @@ fn run() -> Result<()> {
             }
         }
         Some(Commands::Upcoming(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let rows = answer::upcoming(&conn, args.days)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -585,7 +585,7 @@ fn run() -> Result<()> {
             }
         }
         Some(Commands::Related(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let rows = answer::related_as(&conn, &args.name, &normalize_acl_agent(&args.as_agent))?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -601,7 +601,7 @@ fn run() -> Result<()> {
             }
         }
         Some(Commands::Brief(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             print_pack(answer::brief(&conn, &args.agent)?, args.json)?;
         }
         Some(Commands::Context(args)) => {
@@ -609,7 +609,9 @@ fn run() -> Result<()> {
             if task.trim().is_empty() {
                 bail!("context requires a task");
             }
-            let conn = storage::open(&db.path)?;
+            // Context only reads: schema initialization seeds metadata and rebuilds FTS,
+            // unnecessarily joining the writer queue (or failing on read-only hosts).
+            let conn = storage::open_read_only(&db.path)?;
             print_pack(
                 answer::context(&conn, &args.agent, &task, args.budget)?,
                 args.json,
@@ -620,8 +622,11 @@ fn run() -> Result<()> {
             if what.trim().is_empty() {
                 bail!("missed requires text");
             }
-            let conn = storage::open(&db.path)?;
-            let row = answer::missed(&conn, &what, &args.by)?;
+            let mut conn = storage::open_waiting_for_writer(&db.path)?;
+            // Keep the durable miss and its FTS entry together across ingest rebuilds.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let row = answer::missed(&tx, &what, &args.by)?;
+            tx.commit()?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&row)?); // LCOV_EXCL_LINE: coverage artifact; asserted by adjacent tests.
             } else {
@@ -674,7 +679,7 @@ fn run() -> Result<()> {
             )?; // LCOV_EXCL_LINE: coverage artifact; asserted by adjacent tests.
         }
         Some(Commands::Stats(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let sources = ingest::discover_paths(None)?;
             let stats = storage::stats(&conn, &sources)?;
             if args.json {
@@ -692,7 +697,11 @@ fn run() -> Result<()> {
                     "last_ingest_ts: {}",
                     stats.last_ingest_ts.unwrap_or_else(|| "never".to_string())
                 );
-                println!("stale: {}", stats.stale);
+                if let Some(reason) = stats.stale_reason {
+                    println!("stale: {} (reason: {})", stats.stale, reason);
+                } else {
+                    println!("stale: {}", stats.stale);
+                }
                 println!("memories_by_scope: {:?}", stats.memories_by_scope);
                 println!("memories_by_owner: {:?}", stats.memories_by_owner);
                 println!("memories_by_type: {:?}", stats.memories_by_type);
@@ -713,7 +722,7 @@ fn run() -> Result<()> {
             let mut conn = if args.apply {
                 storage::open_existing_read_write(&db.path)?
             } else {
-                storage::open_read_only(&db.path)?
+                storage::open_for_read(&db.path)?
             };
             let report = storage::dedupe_ingested_episodes(&mut conn, args.apply)?;
             if args.json {
@@ -727,14 +736,14 @@ fn run() -> Result<()> {
             }
         }
         Some(Commands::PruneReport(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             print_pack(
                 answer::prune_report_as(&conn, &normalize_acl_agent(&args.as_agent))?,
                 args.json,
             )?; // LCOV_EXCL_LINE: successful prune render asserted by CLI privacy golden.
         }
         Some(Commands::Consolidate(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let report = graduation::consolidate_as(
                 &conn,
                 args.at_close,
@@ -879,19 +888,19 @@ fn run_lock(args: LockArgs, db: &DbPathResolution) -> Result<()> {
             {
                 bail!("scope must be os, company, or product:<slug>");
             }
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let rows = locks::list_locks(&conn, args.scope.as_deref(), args.include_superseded)?;
             print_lock_list(rows, args.json)?;
         }
         Some(LockCommands::Show(args)) => {
-            let conn = storage::open(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             let Some(row) = locks::show_lock(&conn, &args.slug)? else {
                 bail!("lock {:?} not found", args.slug);
             };
             print_lock_row(row, args.json)?;
         }
         Some(LockCommands::Render(args)) => {
-            let conn = storage::open_read_only(&db.path)?;
+            let conn = storage::open_for_read(&db.path)?;
             if args.into.is_some() || args.target.is_some() {
                 let target = render_target_path(args.into, args.target)?;
                 let report = locks::render_into_marked_section(&conn, &target, args.check)?;
@@ -1116,7 +1125,7 @@ fn print_timeline(
     reader: &str,
     json: bool,
 ) -> Result<()> {
-    let conn = storage::open(&db.path)?;
+    let conn = storage::open_for_read(&db.path)?;
     let rows = timeline_rows(&conn, from.as_deref(), to.as_deref(), reader, 100)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);

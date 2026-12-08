@@ -191,6 +191,19 @@ pub fn run(conn: &mut Connection, reset: bool, source: Option<&str>) -> Result<I
     }
     storage::rebuild_wiki_links(&tx)?;
     storage::rebuild_fts(&tx)?;
+    if source.is_none() {
+        let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES('ingest_source_paths', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![serde_json::to_string(&paths)?],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('ingest_skipped', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![skipped.to_string()],
+    )?;
     storage::set_last_ingest(&tx)?;
     tx.commit()?;
 
@@ -390,7 +403,7 @@ fn ingest_file(
     let path = guard::assert_path_allowed_before_read(&file.path)?;
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
-    match file.source {
+    let result = match file.source {
         "external-memory" => {
             let docs = parser::parse_external_memory(&path, &text);
             ingest_memory_docs(conn, &path, &docs)?;
@@ -436,7 +449,11 @@ fn ingest_file(
         }
         "extra" => ingest_episode_file(conn, episode_deduper, &path, &text, "ticket"),
         _ => Ok((0, 0)),
+    };
+    if result.is_ok() {
+        storage::record_source_hash(conn, &file.path, &bytes)?;
     }
+    result
 }
 
 fn ingest_memory_docs(conn: &Connection, path: &Path, docs: &[parser::MemoryDoc]) -> Result<usize> {
@@ -691,6 +708,56 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn freshness_snapshot_failures_do_not_claim_success() {
+        let _lock = env_lock().lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let _env = EnvGuard::new(root, &root.join("protected"));
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        std::fs::write(root.join("system/memory.md"), "## Fact\nCanonical fact.\n").unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        schema::init_db(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER deny_snapshot BEFORE INSERT ON meta
+            WHEN NEW.key = 'ingest_source_paths'
+            BEGIN SELECT RAISE(ABORT, 'synthetic snapshot failure'); END",
+        )
+        .unwrap();
+        assert!(run(&mut conn, false, None).is_err());
+        assert_eq!(storage::meta_value(&conn, "last_ingest_ts").unwrap(), None);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        conn.execute_batch(
+            "DROP TRIGGER deny_snapshot;
+            CREATE TRIGGER deny_episode BEFORE INSERT ON episodes
+            BEGIN SELECT RAISE(ABORT, 'synthetic episode failure'); END",
+        )
+        .unwrap();
+        let path = root.join("20261012T0100Z-event.md");
+        std::fs::write(&path, "DATE: 2026-10-12\nSynthetic event\n").unwrap();
+        let mut deduper = storage::EpisodeDeduper::load(&conn).unwrap();
+        assert!(
+            ingest_file(
+                &conn,
+                &mut deduper,
+                &SourceFile {
+                    source: "extra",
+                    path: path.clone()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            storage::meta_value(&conn, &format!("source_hash:{}", path.display())).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn source_discovery_uses_aios_root_for_agent_owned_sources() {
         let _lock = env_lock().lock().unwrap();
         let tmp = TempDir::new().unwrap();
@@ -827,6 +894,62 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn team_log_ingest_persists_events_and_deduplicates_repeated_lines() {
+        let _lock = env_lock().lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("workspace");
+        let excluded = tmp.path().join("outside-company");
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        std::fs::create_dir_all(&excluded).unwrap();
+        let _env = EnvGuard::new(&root, &excluded);
+        let path = root.join("system/TEAM_LOG.md");
+        let first_line = "[OPERATOR] 2026-10-12 08:30 AM | shift-bell | batch submitted";
+        std::fs::write(&path, format!("{first_line}\n{first_line}\n")).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        schema::init_db(&conn).unwrap();
+
+        let first = run(&mut conn, false, Some("team-log")).unwrap();
+        assert_eq!((first.memories, first.episodes, first.skipped), (0, 1, 0));
+        let repeated = run(&mut conn, false, Some("team-log")).unwrap();
+        assert_eq!(
+            (repeated.memories, repeated.episodes, repeated.skipped),
+            (0, 0, 0)
+        );
+        let saved: (String, String, String) = conn
+            .query_row(
+                "SELECT actor, kind, body FROM episodes WHERE source_path=?1",
+                params![path.to_string_lossy()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            saved,
+            (
+                "agent:operator".into(),
+                "team-log".into(),
+                first_line.into()
+            )
+        );
+
+        std::fs::write(
+            &path,
+            format!(
+                "{first_line}\n[OPERATOR] 2026-10-12 12:56 PM | shift-bell | lunch submitted\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(run(&mut conn, false, Some("team-log")).unwrap().episodes, 1);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM episodes WHERE kind='team-log'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

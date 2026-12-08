@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::activation;
 use crate::parser::{EpisodeDoc, MemoryDoc};
@@ -28,6 +29,7 @@ pub struct Stats {
     pub episodes_by_kind: BTreeMap<String, i64>,
     pub last_ingest_ts: Option<String>,
     pub stale: bool,
+    pub stale_reason: Option<String>,
 }
 
 const INGESTED_EPISODE_KINDS_SQL: &str =
@@ -116,19 +118,49 @@ pub struct EpisodeDedupeReport {
 }
 
 pub fn open(path: &Path) -> Result<Connection> {
+    open_with_writer_wait(path, false)
+}
+
+/// Miss logging outwaits a normal ingest (up to MISSED_WRITER_WAIT), without replaying inserts.
+pub fn open_waiting_for_writer(path: &Path) -> Result<Connection> {
+    open_with_writer_wait(path, true)
+}
+
+/// Longest a `missed` write waits for another writer.
+pub const MISSED_WRITER_WAIT: Duration = Duration::from_secs(600);
+
+fn open_with_writer_wait(path: &Path, wait: bool) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating db parent {}", parent.display()))?;
     } // LCOV_EXCL_LINE: coverage artifact; asserted by adjacent tests.
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    if wait {
+        // Wait through a full hourly ingest (~3 min), but never forever: a stuck
+        // writer must fail the miss loudly instead of hanging a dispatched run.
+        conn.busy_timeout(MISSED_WRITER_WAIT)?;
+    } else {
+        conn.busy_timeout(Duration::from_millis(5000))?;
+    }
     schema::init_db(&conn)?;
     Ok(conn)
 }
 
+/// Read commands other than `context`: a brand-new install has no index yet, so
+/// create and initialize it once (the pre-12-07 contract), then read without
+/// joining the writer queue. `context` and `misses list` stay strict via `open_read_only`.
+pub fn open_for_read(path: &Path) -> Result<Connection> {
+    if !path.exists() {
+        drop(open(path)?);
+    }
+    open_read_only(path)
+}
+
 pub fn open_read_only(path: &Path) -> Result<Connection> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("opening {} read-only", path.display()))
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {} read-only", path.display()))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    Ok(conn)
 }
 
 pub fn open_existing_read_write(path: &Path) -> Result<Connection> {
@@ -439,7 +471,8 @@ pub fn insert_miss(conn: &Connection, what: &str, by: &str) -> Result<i64> {
 
 pub fn stats(conn: &Connection, source_files: &[PathBuf]) -> Result<Stats> {
     let last_ingest_ts = meta_value(conn, "last_ingest_ts")?;
-    let stale = staleness(&last_ingest_ts, source_files);
+    let stale_reason = staleness(conn, &last_ingest_ts, source_files)?;
+    let stale = stale_reason.is_some();
     let (hot_memories, cold_memories) = hot_cold_counts(conn)?;
     Ok(Stats {
         memories: scalar_count(conn, "SELECT COUNT(*) FROM memories")?,
@@ -475,6 +508,7 @@ pub fn stats(conn: &Connection, source_files: &[PathBuf]) -> Result<Stats> {
         )?, // LCOV_EXCL_LINE: coverage artifact; asserted by adjacent tests.
         last_ingest_ts,
         stale,
+        stale_reason,
     })
 }
 
@@ -537,19 +571,71 @@ fn hot_cold_counts(conn: &Connection) -> Result<(i64, i64)> {
     Ok((hot, cold))
 }
 
-fn staleness(last_ingest_ts: &Option<String>, source_files: &[PathBuf]) -> bool {
-    let Some(last) = last_ingest_ts else {
-        return true;
+pub fn record_source_hash(conn: &Connection, path: &Path, bytes: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![
+            format!("source_hash:{}", path.display()),
+            format!("{:x}", Sha256::digest(bytes))
+        ],
+    )?;
+    Ok(())
+}
+
+/// Content identity is authoritative; legacy databases use mtimes until reingested.
+pub fn source_change_reason(
+    conn: &Connection,
+    path: &Path,
+    last: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let hash = meta_value(conn, &format!("source_hash:{}", path.display()))?;
+    if let Some(hash) = hash {
+        let allowed = crate::guard::assert_path_allowed_before_read(path)?;
+        return Ok(Some(match std::fs::read(&allowed) {
+            Ok(bytes) if format!("{:x}", Sha256::digest(&bytes)) == hash => return Ok(None),
+            Ok(_) => format!("canonical source changed: {}", path.display()),
+            Err(_) => format!("canonical source unreadable: {}", path.display()),
+        }));
+    }
+    Ok(std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .filter(|modified| DateTime::<Utc>::from(*modified) > last)
+        .map(|_| format!("canonical source newer than ingest: {}", path.display())))
+}
+
+fn staleness(
+    conn: &Connection,
+    timestamp: &Option<String>,
+    files: &[PathBuf],
+) -> Result<Option<String>> {
+    let Some(timestamp) = timestamp else {
+        return Ok(Some("never ingested".into()));
     };
-    let Ok(last) = chrono::DateTime::parse_from_rfc3339(last) else {
-        return true;
+    let Ok(last) = DateTime::parse_from_rfc3339(timestamp) else {
+        return Ok(Some("invalid ingest timestamp".into()));
     };
-    source_files.iter().any(|path| {
-        std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .map(|modified| chrono::DateTime::<Utc>::from(modified) > last.with_timezone(&Utc))
-            .unwrap_or(false)
-    })
+    let last = last.with_timezone(&Utc);
+    if Utc::now().signed_duration_since(last) > chrono::Duration::hours(3) {
+        return Ok(Some("ingest older than 3 hours".into()));
+    }
+    if meta_value(conn, "ingest_skipped")?.is_some_and(|count| count != "0") {
+        return Ok(Some("last ingest skipped source files".into()));
+    }
+    if let Some(paths) = meta_value(conn, "ingest_source_paths")? {
+        let previous: BTreeSet<PathBuf> = serde_json::from_str(&paths)?;
+        let current: BTreeSet<PathBuf> = files.iter().cloned().collect();
+        if previous != current {
+            return Ok(Some("canonical source set changed".into()));
+        }
+    }
+    for path in files {
+        if let Some(reason) = source_change_reason(conn, path, last)? {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -560,6 +646,96 @@ mod tests {
     use rusqlite::Connection;
     use std::path::Path;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn missed_writer_wait_is_bounded_at_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_waiting_for_writer(&dir.path().join("shelves.db")).unwrap();
+        let ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ms, 600_000);
+        assert_eq!(MISSED_WRITER_WAIT, std::time::Duration::from_secs(600));
+    }
+
+    #[test]
+    fn linked_sqlite_meets_security_patch_floor() {
+        // RUSTSEC-2026-0459: require the patched bundled SQLite at runtime.
+        let minimum = 3_054_001; // SQLite 3.54.1, encoded by sqlite3_libversion_number.
+        let linked_version = rusqlite::version();
+        assert!(
+            rusqlite::version_number() >= minimum,
+            "linked SQLite {linked_version} is older than required 3.54.1"
+        );
+    }
+
+    #[test]
+    fn freshness_reasons_cover_content_errors_and_legacy() {
+        let conn = test_conn();
+        let root = tempfile::tempdir().unwrap();
+        let _env = crate::test_env_lock().lock().unwrap();
+        let old = std::env::var_os("SHELVES_PROTECTED_ROOT");
+        for previous in [None, Some(root.path().as_os_str().to_owned())] {
+            restore_personal_root(previous.clone());
+            unsafe {
+                std::env::set_var("SHELVES_PROTECTED_ROOT", root.path().join("protected"));
+            }
+            let source = root.path().join("source.md");
+            std::fs::write(&source, "original").unwrap();
+            let last = Utc::now();
+            record_source_hash(&conn, &source, b"original").unwrap();
+            assert_eq!(source_change_reason(&conn, &source, last).unwrap(), None);
+            std::fs::write(&source, "changed").unwrap();
+            assert!(
+                source_change_reason(&conn, &source, last)
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("canonical source changed:")
+            );
+            std::fs::remove_file(&source).unwrap();
+            assert!(
+                source_change_reason(&conn, &source, last)
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("canonical source unreadable:")
+            );
+            assert_eq!(
+                source_change_reason(&conn, &root.path().join("missing"), last).unwrap(),
+                None
+            );
+            let legacy = root.path().join("legacy.md");
+            std::fs::write(&legacy, "legacy").unwrap();
+            assert!(
+                source_change_reason(&conn, &legacy, last - chrono::Duration::days(1))
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("canonical source newer than ingest:")
+            );
+            let protected = root.path().join("protected/source.md");
+            record_source_hash(&conn, &protected, b"secret").unwrap();
+            assert!(source_change_reason(&conn, &protected, last).is_err());
+            restore_personal_root(previous);
+        }
+        restore_personal_root(old);
+    }
+
+    fn restore_personal_root(value: Option<std::ffi::OsString>) {
+        match value {
+            Some(value) => unsafe {
+                std::env::set_var("SHELVES_PROTECTED_ROOT", value);
+            },
+            None => unsafe {
+                std::env::remove_var("SHELVES_PROTECTED_ROOT");
+            },
+        }
+    }
+
+    #[test]
+    fn freshness_hash_write_errors_propagate() {
+        let conn = test_conn();
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(record_source_hash(&conn, Path::new("/tmp/source.md"), b"content").is_err());
+    }
 
     fn test_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -932,7 +1108,12 @@ mod tests {
         drop(conn);
 
         assert!(db.exists());
-        assert!(open_read_only(&db).is_ok());
+        let reader = open_read_only(&db).unwrap();
+        let timeout: i64 = reader
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+        assert!(reader.execute("DELETE FROM meta", []).is_err());
         let err = open_read_only(&tmp.path().join("missing.db")).unwrap_err();
         assert!(err.to_string().contains("read-only"));
     }

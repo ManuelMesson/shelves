@@ -4,11 +4,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{CONTRACT_VERSION, SCHEMA_VERSION};
 
 pub fn init_db(conn: &Connection) -> Result<()> {
+    // The opener owns busy policy, including missed's wait-through-ingest handler.
     conn.execute_batch(
         r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
-PRAGMA busy_timeout=5000;
 
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
@@ -299,6 +299,36 @@ mod tests {
             .unwrap();
         assert_eq!(journal_mode, "wal");
         assert_eq!(busy_timeout, 5000);
+    }
+
+    #[test]
+    fn init_db_sets_wal_and_preserves_caller_busy_policy() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("shelves.db");
+        let mut conn = Connection::open(path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(1234))
+            .unwrap();
+
+        init_db(&conn).unwrap();
+
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(busy_timeout, 1234);
+
+        conn.busy_handler(Some(|_| false)).unwrap();
+        init_db(&conn).unwrap();
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            busy_timeout, 0,
+            "schema init must retain the custom handler"
+        );
     }
 
     #[test]
