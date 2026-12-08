@@ -1108,6 +1108,7 @@ mod tests {
         drop(conn);
 
         assert!(db.exists());
+        assert!(open_read_only(&db).is_ok());
         let reader = open_read_only(&db).unwrap();
         let timeout: i64 = reader
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
